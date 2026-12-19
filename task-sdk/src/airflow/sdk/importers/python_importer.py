@@ -239,11 +239,6 @@ class PythonDagImporter(AbstractDagImporter[FileDagDefinition]):
                 DagImportError(source_reference=repr(definition), message=msg, error_type="segfault")
             )
 
-        try:
-            signal.signal(signal.SIGSEGV, _handle_sigsegv)
-        except (ValueError, AttributeError):
-            log.warning("SIGSEGV signal handler registration failed. Not in the main thread")
-
         log.debug("Importing %r (bundle: %s)", definition, bundle.name)
         mod_name = get_unique_dag_module_name(repr(definition))
 
@@ -302,17 +297,33 @@ class PythonDagImporter(AbstractDagImporter[FileDagDefinition]):
                 f"Value ({dagbag_import_timeout}) from get_dagbag_import_timeout must be int or float"
             )
 
-        if dagbag_import_timeout <= 0:
-            return parse()
-
         timeout_msg = (
             f"DagBag import timeout for {definition!r} after {dagbag_import_timeout}s.\n"
             "Please take a look at these docs to improve your DAG import time:\n"
             "* https://airflow.apache.org/docs/apache-airflow/stable/best-practices.html#top-level-python-code\n"
             "* https://airflow.apache.org/docs/apache-airflow/stable/best-practices.html#reducing-dag-complexity"
         )
-        with timeout(seconds=dagbag_import_timeout, error_message=timeout_msg):
-            return parse()
+
+        try:
+            previous_sigsegv_handler = signal.signal(signal.SIGSEGV, _handle_sigsegv)
+            sigsegv_handler_installed = True
+        except (ValueError, AttributeError):
+            sigsegv_handler_installed = False
+            log.warning("SIGSEGV signal handler registration failed. Not in the main thread")
+        try:
+            if dagbag_import_timeout <= 0:
+                return parse()
+            with timeout(seconds=dagbag_import_timeout, error_message=timeout_msg):
+                return parse()
+        finally:
+            if sigsegv_handler_installed:
+                # A Python handler cannot run until the faulting C call returns, so if it stayed installed a
+                # segfault after parsing (e.g. in a task's native code) would repeat forever instead of
+                # killing the process. None means the previous handler was not set from Python.
+                signal.signal(
+                    signal.SIGSEGV,
+                    signal.SIG_DFL if previous_sigsegv_handler is None else previous_sigsegv_handler,
+                )
 
     def _process_modules(
         self,

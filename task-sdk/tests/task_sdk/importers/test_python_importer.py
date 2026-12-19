@@ -405,8 +405,9 @@ class TestPythonDagImporter:
 
         def mock_signal_func(signum, handler):
             nonlocal registered_handler
-            if signum == signal.SIGSEGV:
+            if signum == signal.SIGSEGV and registered_handler is None:
                 registered_handler = handler
+            return signal.SIG_DFL
 
         with mock.patch("signal.signal", side_effect=mock_signal_func):
             result = importer.import_definition(FilesystemDagDefinition(path=dag_file), bundle=mock_bundle)
@@ -416,6 +417,38 @@ class TestPythonDagImporter:
             assert len(result.errors) == 1
             assert result.errors[0].error_type == "segfault"
             assert "Received SIGSEGV signal while processing" in result.errors[0].message
+
+    @pytest.mark.parametrize(
+        "source",
+        [
+            pytest.param("from airflow.sdk import DAG\ndag = DAG('test_dag')\n", id="dag_imported"),
+            pytest.param("raise RuntimeError('broken Dag file')\n", id="import_error"),
+        ],
+    )
+    def test_sigsegv_handler_restored_after_parsing(self, mock_bundle, source):
+        dag_file = mock_bundle.path / "sample_dag.py"
+        dag_file.write_text(source)
+
+        def previous_handler(signum, frame):
+            pass
+
+        original = signal.signal(signal.SIGSEGV, previous_handler)
+        try:
+            PythonDagImporter().import_definition(FilesystemDagDefinition(path=dag_file), bundle=mock_bundle)
+            assert signal.getsignal(signal.SIGSEGV) is previous_handler
+        finally:
+            signal.signal(signal.SIGSEGV, original)
+
+    def test_sigsegv_handler_restored_to_default_when_previous_not_set_from_python(self, mock_bundle):
+        dag_file = mock_bundle.path / "sample_dag.py"
+        dag_file.write_text("from airflow.sdk import DAG\ndag = DAG('test_dag')\n")
+
+        with mock.patch("signal.signal", autospec=True, return_value=None) as mock_signal:
+            PythonDagImporter().import_definition(FilesystemDagDefinition(path=dag_file), bundle=mock_bundle)
+
+        sigsegv_calls = [c for c in mock_signal.call_args_list if c.args[0] == signal.SIGSEGV]
+        assert len(sigsegv_calls) == 2
+        assert sigsegv_calls[-1] == mock.call(signal.SIGSEGV, signal.SIG_DFL)
 
     def test_sigsegv_handler_registration_failure_logged(self, mock_bundle, caplog):
         dag_file = mock_bundle.path / "sample_dag.py"
